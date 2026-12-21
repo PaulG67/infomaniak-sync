@@ -46,7 +46,8 @@ Dann **Docker → infomaniak-sync → Force Update**. Neue Template-Felder zusä
 - Vorhandene Dateien überschreiben, nur neuere übernehmen, überspringen oder die alte Fassung in `_Versionen` legen
 - Beidseitig: neuere oder grössere Datei, Unraid oder kDrive gewinnt, oder beide Fassungen bleiben
 - Dateitypen einschliessen (zum Beispiel nur `.epub`) oder bestimmte Typen auslassen
-- Live-Überwachung: die Quelle wird periodisch geprüft, neue Dateien starten den Auftrag
+- Live-Überwachung: die Quelle wird periodisch geprüft, neue Dateien starten den Auftrag. Dateien, deren Grösse noch wächst, werden nicht unvollständig übernommen
+- Optional: Live-Überwachung wartet, wenn die Unraid-Disks schlafen, und läuft erst wieder, wenn sie wach sind
 - Zeitplan manuell, im Intervall, täglich, wöchentlich oder als Cron
 - Probelauf, Bandbreitenlimit, Mindestalter, maximale Dateigrösse, Ausschlüsse
 - Erstabgleich für den beidseitigen Modus, danach läuft der Zeitplan
@@ -54,6 +55,8 @@ Dann **Docker → infomaniak-sync → Force Update**. Neue Template-Felder zusä
 Angleichen löscht Dateien auf der Zielseite. Die Oberfläche verlangt dafür eine Bestätigung. Der beidseitige Zeitplan startet erst nach einem manuellen Erstabgleich. Dabei landen überschriebene Fassungen im Versionsordner.
 
 Für SMB-Backup im Unraid-Template den Path **Remotes** auf Host `/mnt/remotes` setzen (Access Mode Read/Write/Slave). Pro Auftrag unter SMB-Backup den Share wählen. Nach Force Update einmal **Edit → Apply**.
+
+Für «nur bei wachen Disks» den Path **Unraid-Status** auf Host `/var/local/emhttp` setzen (nur lesend). Danach Edit → Apply.
 
 Ordner namens `.oc-nodes` und die Dateien darin (OpenCloud-Metadaten) bleiben in der Probelauf-Tabelle ausgeblendet. Synchronisiert werden sie weiterhin.
 
@@ -80,6 +83,7 @@ services:
       - /mnt/user:/shares
       - /mnt/remotes:/synology
       - /boot/config/plugins/unassigned.devices:/unassigned-devices:ro
+      - /var/local/emhttp:/unraid-emhttp:ro
       - /boot/config/plugins/rclone/.rclone.conf:/rclone/rclone.conf:ro
 ```
 

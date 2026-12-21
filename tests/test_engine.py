@@ -24,6 +24,7 @@ from app.engine import (
     render_rclone_conf,
     render_remote_conf,
     source_has_ready_files,
+    source_still_changing,
     source_watch_fingerprint,
 )
 
@@ -667,6 +668,7 @@ def test_share_copy_and_type_filters(tmp_path):
             include_types=".epub, PDF",
             exclude_types=".tmp",
             live_watch=True,
+            live_watch_awake_only=True,
             mappings=[{"local": "inbox", "share": "library"}],
         ),
         old=None,
@@ -677,6 +679,7 @@ def test_share_copy_and_type_filters(tmp_path):
     assert job["share_enabled"] is True
     assert job["include_types"] == ".epub, .pdf"
     assert job["live_watch"] is True
+    assert job["live_watch_awake_only"] is True
     text = render_filters(job)
     assert "+ *.epub" in text
     assert "+ *.pdf" in text
@@ -755,7 +758,10 @@ def test_watch_fingerprint_respects_types_and_min_age(tmp_path):
     (root / "inbox" / "notes.txt").write_text("changed", encoding="utf-8")
     assert source_watch_fingerprint(job, root) == first
     (root / "inbox" / "more.epub").write_bytes(b"epub2")
-    assert source_watch_fingerprint(job, root) != first
+    grown = source_watch_fingerprint(job, root)
+    assert grown != first
+    (root / "inbox" / "more.epub").write_bytes(b"epub2-still-writing")
+    assert source_still_changing(grown, source_watch_fingerprint(job, root))
     young = prepare_job(
         payload(
             kdrive_enabled=False,

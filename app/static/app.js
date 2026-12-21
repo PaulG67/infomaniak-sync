@@ -183,6 +183,10 @@ function banners() {
     const why = state.rclone_error ? ` ${esc(state.rclone_error)}` : "";
     parts.push(`<div class="banner warn">rclone wurde im Container nicht gefunden.${why}</div>`);
   }
+  const needsSpin = (state.jobs || []).some((job) => job.live_watch && job.live_watch_awake_only);
+  if (needsSpin && !state.disk_spin?.available) {
+    parts.push(`<div class="banner info">Für «nur bei wachen Disks» im Template den Path <strong>Unraid-Status</strong> auf <code>${esc(state.disk_spin?.example || "/var/local/emhttp")}</code> setzen, dann Edit → Apply.</div>`);
+  }
   return parts.join("");
 }
 
@@ -410,7 +414,11 @@ function renderEdit(id) {
       <section class="card form">
         <h2 class="panel-title">Zeitplan</h2>
         <label class="inline check"><input type="checkbox" name="live_watch" ${job.live_watch ? "checked" : ""} /> Live überwachen: neue oder geänderte Dateien in der Quelle starten den Auftrag</label>
-        <p class="hint">Die Quelle wird alle paar Sekunden geprüft. Unraid-Shares liefern oft keine Datei-Ereignisse, deshalb wird abgefragt statt inotify.</p>
+        <p class="hint">Die Quelle wird alle paar Sekunden geprüft. Unraid-Shares liefern oft keine Datei-Ereignisse, deshalb wird abgefragt statt inotify. Dateien, deren Grösse noch wächst, warten bis zum nächsten unveränderten Takt und bis das Mindestalter erreicht ist.</p>
+        <div data-live-awake>
+          <label class="inline check"><input type="checkbox" name="live_watch_awake_only" ${job.live_watch_awake_only ? "checked" : ""} /> Nur laufen, wenn die Unraid-Disks wach sind</label>
+          <p class="hint">Schlafen alle Daten-Disks, liest die Überwachung die Shares nicht und weckt sie nicht auf. Sobald die Disks wieder laufen, geht die Prüfung weiter. Dafür braucht der Container den Path Unraid-Status.</p>
+        </div>
         <label>Zeitplan${fieldSelect("schedule_type", [
           ["manual", "Nur manuell"],
           ["interval", "Intervall"],
@@ -676,6 +684,7 @@ function syncVisibility() {
   document.getElementById("confirm-root-field").hidden = !root;
   const ocrOn = !!field("ocr_pdf")?.checked;
   form.querySelector("[data-ocr-langs]")?.toggleAttribute("hidden", !ocrOn);
+  form.querySelector("[data-live-awake]")?.toggleAttribute("hidden", !field("live_watch")?.checked);
   form.querySelector("#target-kdrive")?.classList.toggle("is-off", !kdriveOn);
   form.querySelector("#target-synology")?.classList.toggle("is-off", !synOn);
   form.querySelector("#target-share")?.classList.toggle("is-off", !shareOn);
@@ -747,6 +756,7 @@ function readJob() {
     include_types: field("include_types")?.value.trim() || "",
     exclude_types: field("exclude_types")?.value.trim() || "",
     live_watch: !!field("live_watch")?.checked,
+    live_watch_awake_only: !!field("live_watch")?.checked && !!field("live_watch_awake_only")?.checked,
     compare: field("compare").value,
     min_age: field("min_age").value.trim(),
     max_size: field("max_size").value.trim(),

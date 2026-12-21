@@ -20,6 +20,7 @@ from app.runner import Runner, directory_names, probe
 from app.version import APP_VERSION
 from app.scheduler import start_scheduler
 from app.store import Store
+from app.unraid_spin import CONTAINER_EMHTTP, spin_status
 
 log = logging.getLogger("app")
 
@@ -109,6 +110,7 @@ def create_app() -> Flask:
     shares_root = Path(os.environ.get("SHARES_ROOT", "/shares"))
     remotes_root = Path(os.environ.get("SYNOLOGY_ROOT") or "/synology")
     ud_config_dir = Path(os.environ.get("UD_CONFIG_DIR") or "/unassigned-devices")
+    emhttp_dir = Path(os.environ.get("UNRAID_EMHTTP") or CONTAINER_EMHTTP)
     tz = load_tz(os.environ.get("TZ", "Europe/Zurich"))
     web_password = os.environ.get("WEB_PASSWORD") or ""
     web_user = os.environ.get("WEB_USER") or "admin"
@@ -143,7 +145,7 @@ def create_app() -> Flask:
         env_warning = str(exc)
         log.warning("Container-Parameter ignoriert: %s", exc)
     store.interrupt_stale_runs()
-    runner = Runner(store, shares_root, tz, synology_root=remotes_root)
+    runner = Runner(store, shares_root, tz, synology_root=remotes_root, emhttp_dir=emhttp_dir)
     if os.environ.get("SYNC_SCHEDULER", "1") != "0":
         start_scheduler(runner)
 
@@ -285,6 +287,7 @@ def create_app() -> Flask:
             "synology_ok": remotes_root.is_dir(),
             "synology_example": engine.SYNOLOGY_EXAMPLE,
             "synology": synology,
+            "disk_spin": spin_status(emhttp_dir),
             "app_version": APP_VERSION,
             "rclone": app.config["RCLONE"],
             "rclone_error": app.config["RCLONE_ERROR"],

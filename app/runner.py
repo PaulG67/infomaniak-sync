@@ -8,6 +8,7 @@ import os
 import signal
 import subprocess
 import threading
+import time
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -17,6 +18,7 @@ from app import engine
 from app import ocr as ocr_mod
 from app.remotes import resolve_synology_root
 from app.store import Store
+from app.unraid_spin import CONTAINER_EMHTTP, live_watch_blocked_by_sleep
 
 log = logging.getLogger("app.runner")
 
@@ -29,11 +31,13 @@ class Runner:
         tz: ZoneInfo,
         synology_root: Path | None = None,
         synology_resolver=None,
+        emhttp_dir: Path | None = None,
     ):
         self.store = store
         self.shares_root = shares_root
         self._remotes_root = synology_root
         self._synology_resolver = synology_resolver
+        self.emhttp_dir = Path(emhttp_dir) if emhttp_dir else Path(CONTAINER_EMHTTP)
         self.tz = tz
         self._procs: dict[str, subprocess.Popen] = {}
         self._cancel: set[str] = set()
@@ -140,7 +144,7 @@ class Runner:
         )
         thread = threading.Thread(
             target=self._execute,
-            args=(run_id, snapshot, dry_run, effective_resync, log_path),
+            args=(run_id, snapshot, dry_run, effective_resync, log_path, trigger),
             name=f"sync-{snapshot['id'][:8]}",
             daemon=True,
         )
@@ -213,12 +217,21 @@ class Runner:
                 continue
             if engine.schedule_block(job):
                 continue
+            if live_watch_blocked_by_sleep(job, self.emhttp_dir):
+                continue
             try:
                 fingerprint = engine.source_watch_fingerprint(job, self.shares_root)
                 ready = engine.source_has_ready_files(job, self.shares_root)
                 matching = engine.source_has_files(job, self.shares_root)
             except Exception:
                 log.exception("Live-Überwachung %s", job.get("name"))
+                continue
+            seen = job.get("watch_seen_fp")
+            if fingerprint != seen:
+                self.store.update_job(
+                    job["id"],
+                    lambda item, _fp=fingerprint: item.update(watch_seen_fp=_fp),
+                )
                 continue
             stored = job.get("watch_fp")
             pending = bool(job.get("watch_pending"))
@@ -251,7 +264,7 @@ class Runner:
             slots -= 1
             running.add(job["id"])
 
-    def _execute(self, run_id: str, job: dict, dry_run: bool, resync: bool, log_path: Path) -> None:
+    def _execute(self, run_id: str, job: dict, dry_run: bool, resync: bool, log_path: Path, trigger: str = "manual") -> None:
         status = "ok"
         summary = ""
         try:
@@ -259,6 +272,17 @@ class Runner:
                 status = "cancelled"
                 summary = "abgebrochen"
                 return
+            if trigger == "watch" and not dry_run:
+                before = engine.source_watch_fingerprint(job, self.shares_root)
+                time.sleep(5)
+                after = engine.source_watch_fingerprint(job, self.shares_root)
+                if engine.source_still_changing(before, after) or not engine.source_has_ready_files(job, self.shares_root):
+                    status = "pending"
+                    summary = "Datei wird noch geschrieben · Übertragung wartet"
+                    with log_path.open("w", encoding="utf-8") as handle:
+                        handle.write(f"# {job['name']}\n")
+                        handle.write(f"# Status: in Arbeit — {summary}\n")
+                    return
             ocr_result = None
             extra = []
             nested = engine.config_exclude(self.store.config_dir, self.shares_root)
@@ -442,6 +466,7 @@ class Runner:
                     fingerprint = engine.source_watch_fingerprint(_job, self.shares_root)
                 except Exception:
                     fingerprint = item.get("watch_fp")
+                item["watch_seen_fp"] = fingerprint
                 if _status == "pending":
                     item["watch_pending"] = True
                     return

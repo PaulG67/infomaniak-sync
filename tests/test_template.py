@@ -10,8 +10,12 @@ def test_unraid_template_has_required_fields():
     assert tree.findtext("Repository") == "ghcr.io/paulg67/infomaniak-sync:latest"
     assert tree.findtext("Name") == "infomaniak-sync"
     names = [node.attrib.get("Name") for node in tree.findall("Config")]
-    for required in ("Shares", "Config", "Remotes", "Unassigned Devices", "rclone-Konfiguration", "rclone-Remote", "kDrive-ID", "kDrive-Benutzer", "kDrive-Passwort", "WebUI Port"):
+    for required in ("Shares", "Config", "Remotes", "Unassigned Devices", "Unraid-Status", "rclone-Konfiguration", "rclone-Remote", "kDrive-ID", "kDrive-Benutzer", "kDrive-Passwort", "WebUI Port"):
         assert required in names
+    status = next(node for node in tree.findall("Config") if node.attrib.get("Name") == "Unraid-Status")
+    assert status.attrib.get("Target") == "/unraid-emhttp"
+    assert status.attrib.get("Mode") == "ro"
+    assert status.text == "/var/local/emhttp"
     remotes = next(node for node in tree.findall("Config") if node.attrib.get("Name") == "Remotes")
     assert remotes.attrib.get("Target") == "/synology"
     assert remotes.text == "/mnt/remotes"

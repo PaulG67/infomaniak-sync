@@ -129,6 +129,7 @@ def blank_job() -> dict:
         "include_types": "",
         "exclude_types": "",
         "live_watch": False,
+        "live_watch_awake_only": False,
         "create_empty_dirs": True,
         "copy_links": False,
         "track_renames": False,
@@ -657,6 +658,10 @@ def time_now() -> float:
     return datetime.now().timestamp()
 
 
+def source_still_changing(before: str, after: str) -> bool:
+    return bool(before) and before != after
+
+
 def option_signature(job: dict) -> str:
     payload = {
         "compare": job["compare"],
@@ -965,6 +970,9 @@ def prepare_job(
     include_types = format_file_types(raw.get("include_types") if "include_types" in raw else (old or {}).get("include_types"))
     exclude_types = format_file_types(raw.get("exclude_types") if "exclude_types" in raw else (old or {}).get("exclude_types"))
     live_watch = as_bool(raw.get("live_watch") if "live_watch" in raw else (old or {}).get("live_watch"))
+    live_watch_awake_only = as_bool(
+        raw.get("live_watch_awake_only") if "live_watch_awake_only" in raw else (old or {}).get("live_watch_awake_only")
+    )
     version_dir = clean_rel(raw.get("version_dir") or "_Versionen", label="Versionsordner")
     if not version_dir:
         raise ValueError("Versionsordner fehlt")
@@ -1063,6 +1071,7 @@ def prepare_job(
         "include_types": include_types,
         "exclude_types": exclude_types,
         "live_watch": live_watch,
+        "live_watch_awake_only": bool(live_watch and live_watch_awake_only),
         "create_empty_dirs": as_bool(raw.get("create_empty_dirs"), True),
         "copy_links": as_bool(raw.get("copy_links")),
         "track_renames": as_bool(raw.get("track_renames")),
@@ -1080,6 +1089,7 @@ def prepare_job(
         "last_status": (old or {}).get("last_status"),
         "last_summary": (old or {}).get("last_summary") or "",
         "watch_fp": None if live_watch and not (old or {}).get("live_watch") else (old or {}).get("watch_fp"),
+        "watch_seen_fp": None if live_watch and not (old or {}).get("live_watch") else (old or {}).get("watch_seen_fp"),
         "watch_pending": False if live_watch and not (old or {}).get("live_watch") else bool((old or {}).get("watch_pending")),
     }
     render_filters(job)
@@ -1182,6 +1192,9 @@ def describe(job: dict) -> str:
     parts.append("Ordner: " + ("; ".join(pairs) if pairs else "—") + ".")
     if job.get("live_watch"):
         parts.append("Live-Überwachung: neue Dateien in der Quelle starten den Auftrag.")
+        parts.append("Dateien, deren Grösse noch wächst, werden erst nach dem Schreiben übernommen.")
+        if job.get("live_watch_awake_only"):
+            parts.append("Schlafen die Unraid-Disks, wartet die Überwachung, bis sie wieder laufen.")
     included = str(job.get("include_types") or "").strip()
     excluded_types = str(job.get("exclude_types") or "").strip()
     if included:
