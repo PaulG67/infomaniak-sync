@@ -23,6 +23,8 @@ from app.engine import (
     render_filters,
     render_rclone_conf,
     render_remote_conf,
+    source_has_ready_files,
+    source_watch_fingerprint,
 )
 
 TZ = ZoneInfo("Europe/Zurich")
@@ -651,3 +653,120 @@ def test_host_script_includes_synology(tmp_path):
     assert "SYNOLOGY=/mnt/remotes" in script
     assert '"${SYNOLOGY}/Backup/Fotos"' in script
     assert "Infomaniak:Fotos" in script
+
+
+def test_share_copy_and_type_filters(tmp_path):
+    root = shares(tmp_path)
+    (root / "inbox").mkdir()
+    (root / "library").mkdir()
+    job = prepare_job(
+        payload(
+            kdrive_enabled=False,
+            share_enabled=True,
+            share_mode="upload",
+            include_types=".epub, PDF",
+            exclude_types=".tmp",
+            live_watch=True,
+            mappings=[{"local": "inbox", "share": "library"}],
+        ),
+        old=None,
+        shares_root=root,
+        now=NOW,
+        tz=TZ,
+    )
+    assert job["share_enabled"] is True
+    assert job["include_types"] == ".epub, .pdf"
+    assert job["live_watch"] is True
+    text = render_filters(job)
+    assert "+ *.epub" in text
+    assert "+ *.pdf" in text
+    assert "- *.tmp" in text
+    assert text.strip().endswith("- *")
+    steps = build_commands(
+        job,
+        shares_root=root,
+        config_path=tmp_path / "rclone.conf",
+        filter_path=tmp_path / "filters.txt",
+        workdir_base=tmp_path / "bisync",
+        version_root=tmp_path / "versions",
+        stamp="20261012-100000",
+    )
+    assert [step["target"] for step in steps] == ["share"]
+    assert steps[0]["argv"][1] == "copy"
+    assert str((root / "inbox").resolve()) in steps[0]["argv"]
+    assert str((root / "library").resolve()) in steps[0]["argv"]
+    assert "Share:" in describe(job)
+    assert ".epub" in describe(job)
+    assert "Live-Überwachung" in describe(job)
+
+
+def test_share_rejects_overlap_and_move_with_second_target(tmp_path):
+    root = shares(tmp_path)
+    (root / "inbox").mkdir()
+    with pytest.raises(ValueError, match="überlappen"):
+        prepare_job(
+            payload(
+                kdrive_enabled=False,
+                share_enabled=True,
+                mappings=[{"local": "inbox", "share": "inbox/out"}],
+            ),
+            old=None,
+            shares_root=root,
+            now=NOW,
+            tz=TZ,
+        )
+    with pytest.raises(ValueError, match="einem aktiven Ziel"):
+        prepare_job(
+            payload(
+                kdrive_enabled=True,
+                share_enabled=True,
+                share_mode="move",
+                confirm_delete=True,
+                mappings=[{"local": "inbox", "remote": "Fotos", "share": "library"}],
+            ),
+            old=None,
+            shares_root=root,
+            now=NOW,
+            tz=TZ,
+        )
+
+
+def test_watch_fingerprint_respects_types_and_min_age(tmp_path):
+    root = shares(tmp_path)
+    (root / "inbox").mkdir()
+    (root / "library").mkdir()
+    (root / "inbox" / "book.epub").write_bytes(b"epub")
+    (root / "inbox" / "notes.txt").write_text("nope", encoding="utf-8")
+    job = prepare_job(
+        payload(
+            kdrive_enabled=False,
+            share_enabled=True,
+            include_types=".epub",
+            min_age="",
+            mappings=[{"local": "inbox", "share": "library"}],
+        ),
+        old=None,
+        shares_root=root,
+        now=NOW,
+        tz=TZ,
+    )
+    first = source_watch_fingerprint(job, root)
+    assert source_has_ready_files(job, root)
+    (root / "inbox" / "notes.txt").write_text("changed", encoding="utf-8")
+    assert source_watch_fingerprint(job, root) == first
+    (root / "inbox" / "more.epub").write_bytes(b"epub2")
+    assert source_watch_fingerprint(job, root) != first
+    young = prepare_job(
+        payload(
+            kdrive_enabled=False,
+            share_enabled=True,
+            include_types=".epub",
+            min_age="1h",
+            mappings=[{"local": "inbox", "share": "library"}],
+        ),
+        old=None,
+        shares_root=root,
+        now=NOW,
+        tz=TZ,
+    )
+    assert not source_has_ready_files(young, root, now_ts=(root / "inbox" / "book.epub").stat().st_mtime + 10)

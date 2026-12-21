@@ -29,23 +29,25 @@ def test_health_and_create_job(env):
     client = create_app().test_client()
     health = client.get("/health")
     assert health.status_code == 200
-    assert health.get_json()["version"] == "1.3.5"
+    assert health.get_json()["version"] == "1.4.0"
     page = client.get("/")
     html = page.get_data(as_text=True)
-    assert "Version 1.3.5" in html
-    assert "app.js?v=1.3.5" in html
+    assert "Version 1.4.0" in html
+    assert "app.js?v=1.4.0" in html
     assert "Einstellungen" in html
     assert 'data-tab="settings"' in html
     assert 'data-tab="connection"' not in html
     assert page.headers["Cache-Control"] == "no-store"
     state = client.get("/api/state").get_json()
     assert state["share_count"] == 2
-    assert state["app_version"] == "1.3.5"
+    assert state["app_version"] == "1.4.0"
     assert "synology_ok" in state
     assert "synology" in state
     assert "shares" in state["synology"]
     assert "scripts_available" not in state
     assert state["blank"]["mode"] == "upload"
+    assert state["blank"]["share_enabled"] is False
+    assert state["blank"]["live_watch"] is False
     created = client.post(
         "/api/jobs",
         json={
@@ -367,6 +369,31 @@ def test_run_requires_connection(env):
     started = client.post(f"/api/jobs/{job_id}/run", json={})
     assert started.status_code == 400
     assert "nicht eingerichtet" in started.get_json()["error"]
+
+
+def test_share_job_preview_without_webdav(env):
+    client = create_app().test_client()
+    payload = {
+        "name": "Buecher",
+        "kdrive_enabled": False,
+        "share_enabled": True,
+        "share_mode": "upload",
+        "include_types": ".epub",
+        "exclude_types": ".tmp",
+        "live_watch": True,
+        "mappings": [{"local": "photos", "share": "docs"}],
+    }
+    created = client.post("/api/jobs", json=payload)
+    assert created.status_code == 200, created.get_json()
+    job = created.get_json()["job"]
+    assert job["share_enabled"] is True
+    assert job["include_types"] == ".epub"
+    preview = client.post("/api/preview", json={"job": payload})
+    assert preview.status_code == 200, preview.get_json()
+    commands = "\n".join(preview.get_json()["commands"])
+    assert "rclone copy" in commands
+    assert "docs" in commands
+    assert "Live-Überwachung" in preview.get_json()["description"]
 
 
 def test_state_survives_incomplete_job_mappings(env):

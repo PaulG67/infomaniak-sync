@@ -6,6 +6,11 @@ const MODE = {
   mirror_down: "Nach Unraid angleichen",
   bisync: "Beidseitig",
 };
+const SHARE_MODE = [
+  ["upload", "Kopieren (Quelle bleibt)"],
+  ["move", "Verschieben (Quelle löschen)"],
+  ["mirror_up", "Nach Ziel angleichen"],
+];
 const STATUS = {
   ok: "erfolgreich",
   pending: "in Arbeit",
@@ -189,6 +194,7 @@ function renderList() {
     const sources = job.mappings.map((item) => item.local || "/").join(", ");
     const kdMode = job.kdrive_mode || job.mode || "upload";
     const synMode = job.synology_mode || (job.mode === "bisync" ? "upload" : job.mode) || "upload";
+    const shareMode = job.share_mode || "upload";
     const webdavName = job.rclone_remote || state.connection?.rclone_remote || "WebDAV";
     const kdriveChip = job.kdrive_enabled !== false
       ? `<span class="target-chip on">${esc(webdavName)} · ${esc(MODE[kdMode] || kdMode)}</span>`
@@ -197,6 +203,10 @@ function renderList() {
     const smbChip = job.synology_enabled
       ? `<span class="target-chip on">${esc(smbLabel)} · ${esc(MODE[synMode] || synMode)}</span>`
       : `<span class="target-chip off">SMB aus</span>`;
+    const shareChip = job.share_enabled
+      ? `<span class="target-chip on">Share · ${esc((SHARE_MODE.find(([value]) => value === shareMode) || [shareMode, shareMode])[1])}</span>`
+      : `<span class="target-chip off">Share aus</span>`;
+    const watchChip = job.live_watch ? `<span class="target-chip on">Live</span>` : "";
     const pairs = job.mappings.map((item) => {
       const ends = [];
       if (job.kdrive_enabled !== false) ends.push(`${webdavName}:${item.remote || "/"}`);
@@ -205,6 +215,7 @@ function renderList() {
         const sub = (item.synology || "").replace(/^\/+|\/+$/g, "");
         ends.push(sub ? `SMB:${share}/${sub}` : `SMB:${share}`);
       }
+      if (job.share_enabled) ends.push(`Share:${item.share || "/"}`);
       return `${item.local || "/"} → ${ends.join(" · ") || "—"}`;
     }).join(", ");
     const needsResync = job.kdrive_enabled !== false && kdMode === "bisync" && !job.bisync_ready;
@@ -213,7 +224,7 @@ function renderList() {
         <h2>${esc(job.name)}</h2>
         <span class="pill ${esc(status)}">${esc(status ? STATUS[status] || status : "bereit")}</span>
       </div>
-      <div class="target-chips">${kdriveChip}${smbChip}</div>
+      <div class="target-chips">${kdriveChip}${smbChip}${shareChip}${watchChip}</div>
       <p class="meta">Quelle: ${esc(sources || "—")} · ${esc(job.schedule_label)} · ${job.enabled ? "aktiv" : "pausiert"}<br>${esc(pairs)}</p>
       <p class="meta">Nächster Lauf: ${esc(job.next_run ? fmtTime(job.next_run) : "—")}${job.schedule_block ? ` · ${esc(job.schedule_block)}` : ""}</p>
       ${job.last_summary ? `<p class="meta">${esc(job.last_summary)}</p>` : ""}
@@ -238,7 +249,7 @@ function renderList() {
       <button type="button" class="primary" data-go="#/new">Auftrag anlegen</button>
       <button type="button" data-act="pause">${settings.schedules_paused ? "Zeitpläne fortsetzen" : "Alle Zeitpläne pausieren"}</button>
     </div>
-    <div class="stack">${cards || `<div class="card"><p>Noch kein Auftrag. Eine Unraid-Quelle, dann WebDAV und/oder SMB als Ziel.</p></div>`}</div>`;
+    <div class="stack">${cards || `<div class="card"><p>Noch kein Auftrag. Eine Unraid-Quelle, dann WebDAV, SMB und/oder einen anderen Share als Ziel.</p></div>`}</div>`;
 }
 
 function fieldSelect(name, options, selected) {
@@ -254,7 +265,7 @@ function renderEdit(id) {
   }
   const job = existing ? structuredClone(existing) : structuredClone(state.blank);
   const schedule = job.schedule || state.blank.schedule;
-  const maps = job.mappings.length ? job.mappings : [{ local: "", remote: "", synology: "" }];
+  const maps = job.mappings.length ? job.mappings : [{ local: "", remote: "", synology: "", share: "" }];
   const shareOptions = (state.synology?.shares || []).map((item) =>
     `<option value="${esc(item.id)}" ${item.id === (job.synology_share || "") ? "selected" : ""}>${esc(item.source || item.id)}${item.mounted ? "" : " (ausgehängt)"}</option>`
   ).join("");
@@ -268,7 +279,7 @@ function renderEdit(id) {
         <div class="split">
           <div>
             <h2 class="panel-title">Quelle</h2>
-            <p class="hint">Dieselbe Unraid-Quelle gilt für beide Ziele.</p>
+            <p class="hint">Dieselbe Unraid-Quelle gilt für alle Ziele.</p>
           </div>
           <button type="button" data-act="add-map">Quelle hinzufügen</button>
         </div>
@@ -361,10 +372,45 @@ function renderEdit(id) {
             <p class="hint">${state.synology_ok ? "Share zuerst wählen, dann Ordner." : "Path Remotes fehlt noch (Host /mnt/remotes, Slave)."}</p>
           </div>
         </section>
+        <section class="card form target-card" data-target="share" id="target-share">
+          <div class="target-head">
+            <div>
+              <h2 class="panel-title">Anderer Share</h2>
+              <p class="hint">Dateien von einem Unraid-Share auf einen anderen kopieren oder verschieben</p>
+            </div>
+            <label class="switch">
+              <input type="checkbox" name="share_enabled" ${job.share_enabled ? "checked" : ""} />
+              <span class="switch-ui"></span>
+              <span class="switch-label">Aktiv</span>
+            </label>
+          </div>
+          <div class="target-body" data-target-body="share">
+            <label>Art${fieldSelect("share_mode", SHARE_MODE, job.share_mode || "upload")}</label>
+            <label>Vorhandene Dateien${fieldSelect("share_existing", [
+              ["newer", "Nur neuere Quelle übernehmen"],
+              ["overwrite", "Abweichende überschreiben"],
+              ["skip", "Vorhandene überspringen"],
+              ["version", "Alte Fassung in den Versionsordner, dann überschreiben"],
+            ], job.share_existing || job.existing || "newer")}</label>
+            <div data-share-confirm-delete>
+              <label class="inline check"><input type="checkbox" name="share_confirm_delete" ${job.confirm_delete ? "checked" : ""} /> <span data-share-delete-label>Löschungen für den Ziel-Share bestätigen</span></label>
+              <p class="hint" data-share-delete-hint></p>
+            </div>
+            <div id="share-dests">${maps.map((item, index) => shareDestRow(item, index)).join("")}</div>
+            <p class="hint">Zielordner darf anders heissen und muss ein anderer Pfad als die Quelle sein.</p>
+          </div>
+        </section>
       </div>
-      <p class="hint target-note">Mindestens ein Ziel muss aktiv sein. Zeitplan gilt für beide Ziele gemeinsam.</p>
+      <p class="hint target-note">Mindestens ein Ziel muss aktiv sein. Zeitplan und Live-Überwachung gelten für alle Ziele gemeinsam.</p>
+      <section class="card form">
+        <h2 class="panel-title">Dateitypen</h2>
+        <label>Nur diese Typen<input name="include_types" value="${esc(job.include_types || "")}" spellcheck="false" placeholder=".epub, .pdf" /><span class="hint">Leer = alle Typen. Mehrere durch Komma oder Leerzeichen trennen.</span></label>
+        <label>Diese Typen nicht kopieren oder verschieben<input name="exclude_types" value="${esc(job.exclude_types || "")}" spellcheck="false" placeholder=".tmp, .partial" /><span class="hint">Zum Beispiel .bak oder .tmp. Ausgeschlossene Dateien bleiben liegen.</span></label>
+      </section>
       <section class="card form">
         <h2 class="panel-title">Zeitplan</h2>
+        <label class="inline check"><input type="checkbox" name="live_watch" ${job.live_watch ? "checked" : ""} /> Live überwachen: neue oder geänderte Dateien in der Quelle starten den Auftrag</label>
+        <p class="hint">Die Quelle wird alle paar Sekunden geprüft. Unraid-Shares liefern oft keine Datei-Ereignisse, deshalb wird abgefragt statt inotify.</p>
         <label>Zeitplan${fieldSelect("schedule_type", [
           ["manual", "Nur manuell"],
           ["interval", "Intervall"],
@@ -470,8 +516,8 @@ function sourceRow(item, index) {
     <label>Unraid-Ordner<input name="local" value="${esc(item.local || "")}" spellcheck="false" placeholder="photos oder photos/2024" data-sync-source /></label>
     <div class="row map-actions">
       <button type="button" data-act="browse" data-field="local">Unraid wählen</button>
-      <button type="button" data-act="same-path">Gleicher Pfad in beide Ziele</button>
-      <button type="button" data-act="base-name">Nur Ordnername in beide Ziele</button>
+      <button type="button" data-act="same-path">Gleicher Pfad in alle Ziele</button>
+      <button type="button" data-act="base-name">Nur Ordnername in alle Ziele</button>
       <button type="button" data-act="remove-map">Entfernen</button>
     </div>
   </div>`;
@@ -493,12 +539,21 @@ function smbDestRow(item, index) {
   </div>`;
 }
 
+function shareDestRow(item, index) {
+  return `<div class="dest-row" data-map-index="${index}">
+    <div class="dest-from"><span class="dest-tag">von</span> <strong class="source-ref">${esc(sourceLabel(item.local))}</strong></div>
+    <label>Ziel-Share<input name="share" value="${esc(item.share || "")}" spellcheck="false" placeholder="ebooks oder Archiv/Buecher" /></label>
+    <button type="button" data-act="browse" data-field="share">Share wählen</button>
+  </div>`;
+}
+
 function reindexMaps() {
   const form = document.getElementById("job-form");
   if (!form) return;
   [...form.querySelectorAll(".source-row")].forEach((row, index) => { row.dataset.mapIndex = String(index); });
   [...form.querySelectorAll("#kdrive-dests .dest-row")].forEach((row, index) => { row.dataset.mapIndex = String(index); });
   [...form.querySelectorAll("#smb-dests .dest-row")].forEach((row, index) => { row.dataset.mapIndex = String(index); });
+  [...form.querySelectorAll("#share-dests .dest-row")].forEach((row, index) => { row.dataset.mapIndex = String(index); });
   syncSourceLabels();
 }
 
@@ -532,18 +587,23 @@ function syncVisibility() {
   const field = (name) => form.querySelector(`[name="${name}"]`);
   const kdriveOn = field("kdrive_enabled").checked;
   const synOn = field("synology_enabled").checked;
+  const shareOn = !!field("share_enabled")?.checked;
   const kdMode = field("kdrive_mode")?.value || "upload";
   const synMode = field("synology_mode")?.value || "upload";
+  const shareMode = field("share_mode")?.value || "upload";
   const kdBisync = kdMode === "bisync";
   const kdMirror = isMirrorMode(kdMode);
   const synMirror = isMirrorMode(synMode);
+  const shareMirror = isMirrorMode(shareMode);
   const kdConfirm = needsDeleteConfirm(kdMode);
   const synConfirm = needsDeleteConfirm(synMode);
+  const shareConfirm = needsDeleteConfirm(shareMode);
   form.querySelector("[data-kdrive-existing]")?.toggleAttribute("hidden", kdBisync);
   form.querySelector("[data-kdrive-conflict]")?.toggleAttribute("hidden", !kdBisync);
   form.querySelector("[data-kdrive-keep-version]")?.toggleAttribute("hidden", !kdBisync);
   form.querySelector("[data-kdrive-confirm-delete]")?.toggleAttribute("hidden", !kdConfirm);
   form.querySelector("[data-smb-confirm-delete]")?.toggleAttribute("hidden", !synConfirm);
+  form.querySelector("[data-share-confirm-delete]")?.toggleAttribute("hidden", !shareConfirm);
   const webdav = effectiveWebdav(field("rclone_remote")?.value || "");
   const peer = webdav.is_kdrive ? "kDrive" : (webdav.name || "WebDAV");
   const hint = form.querySelector("[data-webdav-hint]");
@@ -580,6 +640,14 @@ function syncVisibility() {
         : "Dateien auf SMB, die im Unraid-Ordner fehlen, werden gelöscht.";
     }
   }
+  const shareHint = form.querySelector("[data-share-delete-hint]");
+  if (shareHint) {
+    if (isMoveMode(shareMode)) {
+      shareHint.textContent = "Nach erfolgreichem Verschieben auf den Ziel-Share werden die Quelldateien gelöscht.";
+    } else {
+      shareHint.textContent = "Dateien auf dem Ziel-Share, die in der Quelle fehlen, werden gelöscht.";
+    }
+  }
   const kdDeleteLabel = form.querySelector("[data-webdav-delete-label]");
   if (kdDeleteLabel) {
     kdDeleteLabel.textContent = isMoveMode(kdMode)
@@ -592,7 +660,13 @@ function syncVisibility() {
       ? "Löschen der Unraid-Quelldateien bestätigen"
       : "Löschungen für SMB bestätigen";
   }
-  document.getElementById("mirror-extra").hidden = !(kdMirror || synMirror);
+  const shareDeleteLabel = form.querySelector("[data-share-delete-label]");
+  if (shareDeleteLabel) {
+    shareDeleteLabel.textContent = isMoveMode(shareMode)
+      ? "Löschen der Unraid-Quelldateien bestätigen"
+      : "Löschungen für den Ziel-Share bestätigen";
+  }
+  document.getElementById("mirror-extra").hidden = !(kdMirror || synMirror || shareMirror);
   const kind = field("schedule_type").value;
   document.getElementById("time-field").hidden = kind !== "daily" && kind !== "weekly";
   document.getElementById("weekday-field").hidden = kind !== "weekly";
@@ -604,8 +678,10 @@ function syncVisibility() {
   form.querySelector("[data-ocr-langs]")?.toggleAttribute("hidden", !ocrOn);
   form.querySelector("#target-kdrive")?.classList.toggle("is-off", !kdriveOn);
   form.querySelector("#target-synology")?.classList.toggle("is-off", !synOn);
+  form.querySelector("#target-share")?.classList.toggle("is-off", !shareOn);
   form.querySelectorAll("[data-target-body=kdrive]").forEach((el) => { el.hidden = !kdriveOn; });
   form.querySelectorAll("[data-target-body=synology]").forEach((el) => { el.hidden = !synOn; });
+  form.querySelectorAll("[data-target-body=share]").forEach((el) => { el.hidden = !shareOn; });
   syncSourceLabels();
 }
 
@@ -614,38 +690,47 @@ function readJob() {
   const field = (name) => form.querySelector(`[name="${name}"]`);
   const kdriveOn = field("kdrive_enabled").checked;
   const synOn = field("synology_enabled").checked;
+  const shareOn = !!field("share_enabled")?.checked;
   const kdMode = field("kdrive_mode")?.value || "upload";
   const synMode = field("synology_mode")?.value || "upload";
+  const shareMode = field("share_mode")?.value || "upload";
   const keepVersion = field("kdrive_keep_version")?.checked;
   const kdExisting = kdMode === "bisync" ? (keepVersion ? "version" : "overwrite") : (field("kdrive_existing")?.value || "newer");
   const synExisting = field("synology_existing")?.value || "newer";
+  const shareExisting = field("share_existing")?.value || "newer";
   let confirmDelete = true;
   if (kdriveOn && needsDeleteConfirm(kdMode)) confirmDelete = confirmDelete && !!field("kdrive_confirm_delete")?.checked;
   if (synOn && needsDeleteConfirm(synMode)) confirmDelete = confirmDelete && !!field("synology_confirm_delete")?.checked;
+  if (shareOn && needsDeleteConfirm(shareMode)) confirmDelete = confirmDelete && !!field("share_confirm_delete")?.checked;
   const id = form.dataset.id;
   const locals = [...form.querySelectorAll(".source-row [name=local]")];
   const remotes = [...form.querySelectorAll("#kdrive-dests [name=remote]")];
   const syns = [...form.querySelectorAll("#smb-dests [name=synology]")];
+  const shares = [...form.querySelectorAll("#share-dests [name=share]")];
   const job = {
     name: field("name").value.trim(),
     enabled: field("enabled").checked,
     kdrive_enabled: kdriveOn,
     synology_enabled: synOn,
+    share_enabled: shareOn,
     synology_share: field("synology_share")?.value || "",
     rclone_remote: field("rclone_remote")?.value || "",
     mappings: locals.map((input, index) => ({
       local: input.value.trim(),
       remote: remotes[index]?.value.trim() || "",
       synology: syns[index]?.value.trim() || "",
+      share: shares[index]?.value.trim() || "",
     })),
-    mode: kdriveOn ? kdMode : synMode,
-    existing: kdriveOn ? kdExisting : synExisting,
+    mode: kdriveOn ? kdMode : (synOn ? synMode : shareMode),
+    existing: kdriveOn ? kdExisting : (synOn ? synExisting : shareExisting),
     conflict: field("kdrive_conflict")?.value || "newer",
     kdrive_mode: kdMode,
     kdrive_existing: kdExisting,
     kdrive_conflict: field("kdrive_conflict")?.value || "newer",
     synology_mode: synMode,
     synology_existing: synExisting,
+    share_mode: shareMode,
+    share_existing: shareExisting,
     confirm_delete: confirmDelete,
     confirm_root: field("confirm_root").checked,
     ocr_pdf: !!field("ocr_pdf")?.checked,
@@ -659,6 +744,9 @@ function readJob() {
     },
     exclude_system: field("exclude_system").checked,
     excludes: field("excludes").value,
+    include_types: field("include_types")?.value.trim() || "",
+    exclude_types: field("exclude_types")?.value.trim() || "",
+    live_watch: !!field("live_watch")?.checked,
     compare: field("compare").value,
     min_age: field("min_age").value.trim(),
     max_size: field("max_size").value.trim(),
@@ -848,7 +936,7 @@ function renderHistory() {
     <td>${esc(fmtTime(run.started_at))}</td>
     <td>${esc(run.job_name)}</td>
     <td><span class="pill ${esc(run.status)}">${esc(STATUS[run.status] || run.status)}${run.dry_run ? " · Probelauf" : ""}</span></td>
-    <td>${esc(run.trigger === "schedule" ? "Zeitplan" : "manuell")}</td>
+    <td>${esc(run.trigger === "schedule" ? "Zeitplan" : (run.trigger === "watch" ? "Live" : "manuell"))}</td>
     <td>${esc(run.summary || "")}</td>
   </tr>`).join("");
   appEl.innerHTML = `<div class="card"><table>
@@ -929,9 +1017,10 @@ function closeModal() {
 
 async function showBrowse(path) {
   const field = browse.field;
-  const endpoint = field === "local" ? "/api/local" : (field === "synology" ? "/api/synology" : "/api/remote");
-  const title = field === "local" ? "Unraid" : (field === "synology" ? "SMB" : "kDrive");
-  const rootName = field === "local" ? "Shares" : title;
+  const localBrowse = field === "local" || field === "share";
+  const endpoint = localBrowse ? "/api/local" : (field === "synology" ? "/api/synology" : "/api/remote");
+  const title = field === "share" ? "Ziel-Share" : (field === "local" ? "Unraid" : (field === "synology" ? "SMB" : "kDrive"));
+  const rootName = localBrowse ? "Shares" : title;
   const query = new URLSearchParams({ path: path || "" });
   if (field === "synology") {
     const share = document.querySelector("#job-form [name=synology_share]")?.value || "";
@@ -960,7 +1049,7 @@ async function showBrowse(path) {
     const dirs = data.dirs.map((dir) =>
       `<button type="button" data-act="enter" data-path="${esc(dir.path)}">${esc(dir.name)}</button>`).join("");
     const canMkdir = field === "remote";
-    const rootHint = field === "local"
+    const rootHint = localBrowse
       ? "Die oberste Ebene sind die Unraid-Shares."
       : (field === "synology"
         ? "Die oberste Ebene ist der gewählte SMB-Share unter /mnt/remotes."
@@ -1037,10 +1126,11 @@ async function onClick(event) {
     }
     if (act === "add-map") {
       const index = document.querySelectorAll(".source-row").length;
-      const blank = { local: "", remote: "", synology: "" };
+      const blank = { local: "", remote: "", synology: "", share: "" };
       document.getElementById("sources").insertAdjacentHTML("beforeend", sourceRow(blank, index));
       document.getElementById("kdrive-dests").insertAdjacentHTML("beforeend", kdriveDestRow(blank, index));
       document.getElementById("smb-dests").insertAdjacentHTML("beforeend", smbDestRow(blank, index));
+      document.getElementById("share-dests").insertAdjacentHTML("beforeend", shareDestRow(blank, index));
       dirty = true;
       syncVisibility();
       schedulePreview();
@@ -1055,10 +1145,12 @@ async function onClick(event) {
         document.querySelector(`.source-row[data-map-index="${index}"] [name=local]`).value = "";
         document.querySelector(`#kdrive-dests .dest-row[data-map-index="${index}"] [name=remote]`).value = "";
         document.querySelector(`#smb-dests .dest-row[data-map-index="${index}"] [name=synology]`).value = "";
+        document.querySelector(`#share-dests .dest-row[data-map-index="${index}"] [name=share]`).value = "";
       } else {
         document.querySelector(`.source-row[data-map-index="${index}"]`)?.remove();
         document.querySelector(`#kdrive-dests .dest-row[data-map-index="${index}"]`)?.remove();
         document.querySelector(`#smb-dests .dest-row[data-map-index="${index}"]`)?.remove();
+        document.querySelector(`#share-dests .dest-row[data-map-index="${index}"]`)?.remove();
         reindexMaps();
       }
       dirty = true;
@@ -1074,8 +1166,10 @@ async function onClick(event) {
       const value = act === "same-path" ? local : (local.split("/").filter(Boolean).pop() || local);
       const remote = document.querySelector(`#kdrive-dests .dest-row[data-map-index="${index}"] [name=remote]`);
       const syn = document.querySelector(`#smb-dests .dest-row[data-map-index="${index}"] [name=synology]`);
+      const share = document.querySelector(`#share-dests .dest-row[data-map-index="${index}"] [name=share]`);
       if (remote) remote.value = value;
       if (syn) syn.value = value;
+      if (share) share.value = value;
       dirty = true;
       schedulePreview();
       return;
@@ -1088,6 +1182,7 @@ async function onClick(event) {
       if (fieldName === "local") input = host?.querySelector("[name=local]");
       if (fieldName === "remote") input = document.querySelector(`#kdrive-dests .dest-row[data-map-index="${index}"] [name=remote]`);
       if (fieldName === "synology") input = document.querySelector(`#smb-dests .dest-row[data-map-index="${index}"] [name=synology]`);
+      if (fieldName === "share") input = document.querySelector(`#share-dests .dest-row[data-map-index="${index}"] [name=share]`);
       browse = { field: fieldName, input, path: "" };
       await showBrowse((input?.value || "").trim());
       return;

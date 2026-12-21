@@ -40,10 +40,13 @@ Dann **Docker → infomaniak-sync → Force Update**. Neue Template-Felder zusä
 
 ## Was ein Auftrag kann
 
-- Infomaniak kDrive und/oder SMB-Backup (Unassigned Devices) in demselben Auftrag, jeweils einzeln abschaltbar
+- Infomaniak kDrive, SMB-Backup (Unassigned Devices) und/oder einen anderen Unraid-Share in demselben Auftrag, jeweils einzeln abschaltbar
+- Dateien von einem Share auf einen anderen kopieren oder verschieben, auch mit Angleichen
 - Nur hochladen, nur herunterladen, eine Seite angleichen (mit Löschen) oder beidseitig (beidseitig nur mit Infomaniak)
 - Vorhandene Dateien überschreiben, nur neuere übernehmen, überspringen oder die alte Fassung in `_Versionen` legen
 - Beidseitig: neuere oder grössere Datei, Unraid oder kDrive gewinnt, oder beide Fassungen bleiben
+- Dateitypen einschliessen (zum Beispiel nur `.epub`) oder bestimmte Typen auslassen
+- Live-Überwachung: die Quelle wird periodisch geprüft, neue Dateien starten den Auftrag
 - Zeitplan manuell, im Intervall, täglich, wöchentlich oder als Cron
 - Probelauf, Bandbreitenlimit, Mindestalter, maximale Dateigrösse, Ausschlüsse
 - Erstabgleich für den beidseitigen Modus, danach läuft der Zeitplan

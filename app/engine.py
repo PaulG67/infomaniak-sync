@@ -42,6 +42,11 @@ MODE_TEXT = {
     "mirror_down": "Unraid wird an WebDAV angeglichen. Dateien, die am Ziel fehlen, werden lokal gelöscht.",
     "bisync": "Beide Seiten werden abgeglichen. Änderungen laufen in beide Richtungen.",
 }
+SHARE_MODE_TEXT = {
+    "upload": "Dateien werden auf den anderen Share kopiert. Die Quelle bleibt.",
+    "move": "Dateien werden auf den anderen Share verschoben.",
+    "mirror_up": "Der Ziel-Share wird an die Quelle angeglichen. Dateien, die in der Quelle fehlen, werden am Ziel gelöscht.",
+}
 EXISTING_TEXT = {
     "overwrite": "Abweichende Dateien werden überschrieben.",
     "newer": "Es wird nur übertragen, wenn die Quelle neuer ist.",
@@ -82,6 +87,21 @@ EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 STAMP_NAME = re.compile(r"^\d{8}-\d{6}$")
 MIRROR_MODES = {"mirror_up", "mirror_down"}
 MOVE_MODES = {"move"}
+SHARE_MODES = ("upload", "move", "mirror_up")
+_TYPE_TOKEN = re.compile(r"^\.?[A-Za-z0-9]{1,20}$")
+_DURATION_PART = re.compile(r"(\d+(?:\.\d+)?)(ns|us|ms|s|m|h|d|w|M|y)")
+_DURATION_SEC = {
+    "ns": 1e-9,
+    "us": 1e-6,
+    "ms": 0.001,
+    "s": 1,
+    "m": 60,
+    "h": 3600,
+    "d": 86400,
+    "w": 604800,
+    "M": 2592000,
+    "y": 31536000,
+}
 
 
 def blank_job() -> dict:
@@ -90,9 +110,10 @@ def blank_job() -> dict:
         "enabled": True,
         "kdrive_enabled": True,
         "synology_enabled": False,
+        "share_enabled": False,
         "synology_share": "",
         "rclone_remote": "",
-        "mappings": [{"local": "", "remote": "", "synology": ""}],
+        "mappings": [{"local": "", "remote": "", "synology": "", "share": ""}],
         "mode": "upload",
         "existing": "newer",
         "conflict": "newer",
@@ -105,6 +126,9 @@ def blank_job() -> dict:
         "max_size": "",
         "exclude_system": True,
         "excludes": "",
+        "include_types": "",
+        "exclude_types": "",
+        "live_watch": False,
         "create_empty_dirs": True,
         "copy_links": False,
         "track_renames": False,
@@ -136,6 +160,17 @@ def target_cfg(job: dict, target: str) -> dict:
             "existing": str(job.get("kdrive_existing") or legacy_existing),
             "conflict": str(job.get("kdrive_conflict") or legacy_conflict),
         }
+    if target == "share":
+        mode = str(job.get("share_mode") or "")
+        if not mode:
+            mode = "upload" if legacy_mode in {"bisync", "download", "mirror_down"} else legacy_mode
+        if mode not in SHARE_MODES:
+            mode = "upload"
+        return {
+            "mode": mode,
+            "existing": str(job.get("share_existing") or legacy_existing),
+            "conflict": "newer",
+        }
     mode = str(job.get("synology_mode") or "")
     if not mode:
         mode = "upload" if legacy_mode == "bisync" else legacy_mode
@@ -151,6 +186,8 @@ def any_mirror_mode(job: dict) -> bool:
         return True
     if job.get("synology_enabled") and target_cfg(job, "synology")["mode"] in MIRROR_MODES:
         return True
+    if job.get("share_enabled") and target_cfg(job, "share")["mode"] in MIRROR_MODES:
+        return True
     return False
 
 
@@ -158,6 +195,8 @@ def any_move_mode(job: dict) -> bool:
     if job.get("kdrive_enabled", True) and target_cfg(job, "kdrive")["mode"] in MOVE_MODES:
         return True
     if job.get("synology_enabled") and target_cfg(job, "synology")["mode"] in MOVE_MODES:
+        return True
+    if job.get("share_enabled") and target_cfg(job, "share")["mode"] in MOVE_MODES:
         return True
     return False
 
@@ -447,6 +486,85 @@ def is_oc_nodes(path: str) -> bool:
     return any(part == ".oc-nodes" for part in parts)
 
 
+def parse_file_types(value) -> list[str]:
+    """«epub, .PDF» → ['epub', 'pdf']."""
+    if isinstance(value, (list, tuple)):
+        raw = " ".join(str(item) for item in value)
+    else:
+        raw = str(value or "")
+    raw = raw.replace("\r", " ").replace("\n", " ")
+    parts = [part.strip() for part in re.split(r"[\s,;]+", raw) if part.strip()]
+    found: list[str] = []
+    seen: set[str] = set()
+    for part in parts:
+        if not _TYPE_TOKEN.fullmatch(part):
+            raise ValueError(f"Dateityp ungültig: {part}")
+        ext = part.lower().lstrip(".")
+        if ext in seen:
+            continue
+        seen.add(ext)
+        found.append(ext)
+    if len(found) > 40:
+        raise ValueError("Höchstens 40 Dateitypen")
+    return found
+
+
+def format_file_types(value) -> str:
+    return ", ".join(f".{ext}" for ext in parse_file_types(value))
+
+
+def file_matches_job_types(filename: str, job: dict) -> bool:
+    name = str(filename or "")
+    suffix = Path(name).suffix.lower().lstrip(".")
+    excluded = parse_file_types(job.get("exclude_types"))
+    if suffix and suffix in excluded:
+        return False
+    included = parse_file_types(job.get("include_types"))
+    if included and suffix not in included:
+        return False
+    return True
+
+
+def _is_system_rel(parts: tuple[str, ...], name: str) -> bool:
+    lowered = name.lower()
+    if lowered in {".ds_store", "thumbs.db"}:
+        return True
+    if lowered.endswith((".partial", ".tmp")) or lowered.startswith("~$") or name.endswith("~"):
+        return True
+    return any(part == "@eaDir" or part == "#recycle" or part.startswith(".Trash-") for part in parts)
+
+
+def iter_source_files(job: dict, shares_root: Path):
+    """Quelldateien, die die Typfilter (und Systemfilter) des Auftrags erfüllen."""
+    for mapping in job.get("mappings") or []:
+        try:
+            root = local_path(shares_root, mapping.get("local") or "")
+        except ValueError:
+            continue
+        if not root.is_dir():
+            continue
+        try:
+            paths = root.rglob("*")
+        except OSError:
+            continue
+        count = 0
+        for path in paths:
+            count += 1
+            if count > 20000:
+                break
+            if not path.is_file() or path.is_symlink():
+                continue
+            try:
+                rel_parts = path.relative_to(root).parts
+            except ValueError:
+                continue
+            if job.get("exclude_system", True) and _is_system_rel(rel_parts, path.name):
+                continue
+            if not file_matches_job_types(path.name, job):
+                continue
+            yield mapping, root, path
+
+
 def render_filters(job: dict, extra_excludes: list[str] | None = None) -> str:
     lines: list[str] = []
     if job.get("exclude_system", True):
@@ -475,7 +593,68 @@ def render_filters(job: dict, extra_excludes: list[str] | None = None) -> str:
             lines.append(line)
         else:
             lines.append(f"- {line}")
+    for ext in parse_file_types(job.get("exclude_types")):
+        lines.append(f"- *.{ext}")
+        lines.append(f"- *.{ext.upper()}")
+    included = parse_file_types(job.get("include_types"))
+    if included:
+        for ext in included:
+            lines.append(f"+ *.{ext}")
+            lines.append(f"+ *.{ext.upper()}")
+        lines.append("- *")
     return ("\n".join(lines) + "\n") if lines else ""
+
+
+def duration_seconds(value: str) -> float:
+    raw = str(value or "").strip()
+    if not raw:
+        return 0.0
+    if not DURATION.fullmatch(raw):
+        return 0.0
+    total = 0.0
+    for amount, unit in _DURATION_PART.findall(raw):
+        total += float(amount) * _DURATION_SEC[unit]
+    return total
+
+
+def _share_paths_overlap(source: str, dest: str) -> bool:
+    source = (source or "").strip("/")
+    dest = (dest or "").strip("/")
+    if source == dest:
+        return True
+    if not source or not dest:
+        return True
+    return source.startswith(dest + "/") or dest.startswith(source + "/")
+
+
+def source_watch_fingerprint(job: dict, shares_root: Path) -> str:
+    items: list[str] = []
+    for mapping, root, path in iter_source_files(job, shares_root):
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        rel = path.relative_to(root).as_posix()
+        items.append(f"{mapping.get('local') or ''}/{rel}|{stat.st_mtime_ns}|{stat.st_size}")
+    digest = hashlib.sha256("\n".join(sorted(items)).encode()).hexdigest()
+    return digest
+
+
+def source_has_ready_files(job: dict, shares_root: Path, *, now_ts: float | None = None) -> bool:
+    now_ts = time_now() if now_ts is None else now_ts
+    min_age = duration_seconds(str(job.get("min_age") or ""))
+    for _mapping, _root, path in iter_source_files(job, shares_root):
+        try:
+            age = now_ts - path.stat().st_mtime
+        except OSError:
+            continue
+        if age >= min_age:
+            return True
+    return False
+
+
+def time_now() -> float:
+    return datetime.now().timestamp()
 
 
 def option_signature(job: dict) -> str:
@@ -485,6 +664,8 @@ def option_signature(job: dict) -> str:
         "max_size": job["max_size"],
         "excludes": job["excludes"],
         "exclude_system": job["exclude_system"],
+        "include_types": job.get("include_types") or "",
+        "exclude_types": job.get("exclude_types") or "",
         "copy_links": job["copy_links"],
         "create_empty_dirs": job["create_empty_dirs"],
         "version_dir": job["version_dir"],
@@ -655,8 +836,12 @@ def prepare_job(
         synology_enabled = as_bool(raw.get("synology_enabled"), False)
     else:
         synology_enabled = as_bool((old or {}).get("synology_enabled"), False)
-    if not kdrive_enabled and not synology_enabled:
-        raise ValueError("Mindestens WebDAV oder SMB muss aktiv sein")
+    if "share_enabled" in raw:
+        share_enabled = as_bool(raw.get("share_enabled"), False)
+    else:
+        share_enabled = as_bool((old or {}).get("share_enabled"), False)
+    if not kdrive_enabled and not synology_enabled and not share_enabled:
+        raise ValueError("Mindestens ein Ziel muss aktiv sein")
     legacy_mode = str(raw.get("mode") or (old or {}).get("mode") or "upload")
     legacy_existing = str(raw.get("existing") or (old or {}).get("existing") or "newer")
     legacy_conflict = str(raw.get("conflict") or (old or {}).get("conflict") or "newer")
@@ -676,17 +861,26 @@ def prepare_job(
         "upload" if legacy_mode == "bisync" else legacy_mode,
     )
     synology_existing = _field("synology_existing", legacy_existing)
+    share_mode = _field(
+        "share_mode",
+        "upload" if legacy_mode in {"bisync", "download", "mirror_down"} else legacy_mode,
+    )
+    share_existing = _field("share_existing", legacy_existing)
     if kdrive_enabled and kdrive_mode not in MODES:
         raise ValueError("WebDAV: Synchronisationsart ungültig")
     if synology_enabled and synology_mode not in MODES:
         raise ValueError("SMB: Synchronisationsart ungültig")
     if synology_enabled and synology_mode == "bisync":
         raise ValueError("Beidseitiger Abgleich gilt nur für WebDAV.")
-    if (
-        kdrive_enabled
-        and synology_enabled
-        and (kdrive_mode in MOVE_MODES or synology_mode in MOVE_MODES)
-    ):
+    if share_enabled and share_mode not in SHARE_MODES:
+        raise ValueError("Share: Kopieren, Verschieben oder Angleichen wählen")
+    active_targets = int(kdrive_enabled) + int(synology_enabled) + int(share_enabled)
+    uses_move_preview = (
+        (kdrive_enabled and kdrive_mode in MOVE_MODES)
+        or (synology_enabled and synology_mode in MOVE_MODES)
+        or (share_enabled and share_mode in MOVE_MODES)
+    )
+    if uses_move_preview and active_targets > 1:
         raise ValueError(
             "Verschieben geht nur mit einem aktiven Ziel. "
             "Sonst fehlt die Quelldatei für das zweite Ziel."
@@ -695,12 +889,17 @@ def prepare_job(
         raise ValueError("WebDAV: Umgang mit vorhandenen Dateien ungültig")
     if synology_enabled and synology_existing not in EXISTING:
         raise ValueError("SMB: Umgang mit vorhandenen Dateien ungültig")
+    if share_enabled and share_existing not in EXISTING:
+        raise ValueError("Share: Umgang mit vorhandenen Dateien ungültig")
     if kdrive_enabled and kdrive_conflict not in CONFLICTS:
         raise ValueError("WebDAV: Konfliktregel ungültig")
-    # Anzeige / Kompatibilität: primäres Ziel WebDAV, sonst SMB
-    mode = kdrive_mode if kdrive_enabled else synology_mode
-    existing = kdrive_existing if kdrive_enabled else synology_existing
-    conflict = kdrive_conflict if kdrive_enabled else "newer"
+    # Anzeige / Kompatibilität: primäres Ziel WebDAV, sonst SMB, sonst Share
+    if kdrive_enabled:
+        mode, existing, conflict = kdrive_mode, kdrive_existing, kdrive_conflict
+    elif synology_enabled:
+        mode, existing, conflict = synology_mode, synology_existing, "newer"
+    else:
+        mode, existing, conflict = share_mode, share_existing, "newer"
     synology_share = str(
         raw.get("synology_share")
         if "synology_share" in raw
@@ -763,6 +962,9 @@ def prepare_job(
     excludes = str(raw.get("excludes") or "")
     if len(excludes) > 8000:
         raise ValueError("Ausschlüsse sind zu lang")
+    include_types = format_file_types(raw.get("include_types") if "include_types" in raw else (old or {}).get("include_types"))
+    exclude_types = format_file_types(raw.get("exclude_types") if "exclude_types" in raw else (old or {}).get("exclude_types"))
+    live_watch = as_bool(raw.get("live_watch") if "live_watch" in raw else (old or {}).get("live_watch"))
     version_dir = clean_rel(raw.get("version_dir") or "_Versionen", label="Versionsordner")
     if not version_dir:
         raise ValueError("Versionsordner fehlt")
@@ -780,6 +982,7 @@ def prepare_job(
         local = clean_rel(item.get("local"), label="Unraid-Ordner")
         remote = clean_rel(item.get("remote"), label="WebDAV-Ordner") if kdrive_enabled else ""
         synology = clean_rel(item.get("synology"), label="SMB-Ordner") if synology_enabled else ""
+        share = clean_rel(item.get("share"), label="Ziel-Share") if share_enabled else ""
         if local in seen:
             raise ValueError(f"Unraid-Ordner doppelt: {local or '/'}")
         seen.add(local)
@@ -792,11 +995,18 @@ def prepare_job(
         if synology_enabled and synology_root is not None:
             dest_must_exist = synology_mode in {"download", "mirror_down"}
             under_root(synology_root, synology, label="SMB-Ordner", must_exist=dest_must_exist)
+        if share_enabled:
+            if not share:
+                raise ValueError("Zielordner auf dem anderen Share fehlt")
+            if _share_paths_overlap(local, share):
+                raise ValueError("Quelle und Ziel-Share dürfen sich nicht überlappen")
+            under_root(shares_root, share, label="Ziel-Share", must_exist=False)
         mappings.append(
             {
                 "local": local,
                 "remote": remote,
                 "synology": synology,
+                "share": share,
                 "bisync_ready": False,
             }
         )
@@ -805,9 +1015,11 @@ def prepare_job(
         mirror_modes.add(kdrive_mode)
     if synology_enabled and synology_mode in MIRROR_MODES:
         mirror_modes.add(synology_mode)
+    if share_enabled and share_mode in MIRROR_MODES:
+        mirror_modes.add(share_mode)
     uses_move = (kdrive_enabled and kdrive_mode in MOVE_MODES) or (
         synology_enabled and synology_mode in MOVE_MODES
-    )
+    ) or (share_enabled and share_mode in MOVE_MODES)
     if uses_move and not as_bool(raw.get("confirm_delete")) and not relax_confirm:
         raise ValueError(
             "Bestätige das Löschen der Quelldateien nach dem erfolgreichen Verschieben."
@@ -825,6 +1037,7 @@ def prepare_job(
         "enabled": as_bool(raw.get("enabled"), True),
         "kdrive_enabled": kdrive_enabled,
         "synology_enabled": synology_enabled,
+        "share_enabled": share_enabled,
         "synology_share": synology_share if synology_enabled else "",
         "rclone_remote": rclone_remote if kdrive_enabled else "",
         "mappings": mappings,
@@ -836,6 +1049,8 @@ def prepare_job(
         "kdrive_conflict": kdrive_conflict if kdrive_enabled else "newer",
         "synology_mode": synology_mode if synology_enabled else "upload",
         "synology_existing": synology_existing if synology_enabled else "newer",
+        "share_mode": share_mode if share_enabled else "upload",
+        "share_existing": share_existing if share_enabled else "newer",
         "version_dir": version_dir,
         "version_keep_days": keep_days,
         "compare": compare,
@@ -845,6 +1060,9 @@ def prepare_job(
         "max_size": max_size,
         "exclude_system": as_bool(raw.get("exclude_system"), True),
         "excludes": excludes.replace("\r\n", "\n").replace("\r", "\n"),
+        "include_types": include_types,
+        "exclude_types": exclude_types,
+        "live_watch": live_watch,
         "create_empty_dirs": as_bool(raw.get("create_empty_dirs"), True),
         "copy_links": as_bool(raw.get("copy_links")),
         "track_renames": as_bool(raw.get("track_renames")),
@@ -861,6 +1079,8 @@ def prepare_job(
         "last_run_at": (old or {}).get("last_run_at"),
         "last_status": (old or {}).get("last_status"),
         "last_summary": (old or {}).get("last_summary") or "",
+        "watch_fp": None if live_watch and not (old or {}).get("live_watch") else (old or {}).get("watch_fp"),
+        "watch_pending": False if live_watch and not (old or {}).get("live_watch") else bool((old or {}).get("watch_pending")),
     }
     render_filters(job)
     job["option_signature"] = option_signature(job)
@@ -874,6 +1094,11 @@ def prepare_job(
         if synology_enabled and synology_existing == "version" and _overlaps(mapping["synology"], prefix):
             raise ValueError(
                 "Der Versionsordner liegt im synchronisierten SMB-Ordner. "
+                "Wähle einen Ordner daneben, zum Beispiel _Versionen."
+            )
+        if share_enabled and share_existing == "version" and _overlaps(mapping["share"], prefix):
+            raise ValueError(
+                "Der Versionsordner liegt im synchronisierten Ziel-Share. "
                 "Wähle einen Ordner daneben, zum Beispiel _Versionen."
             )
     ready_by_pair: dict[tuple[str, str], bool] = {}
@@ -925,6 +1150,12 @@ def describe(job: dict) -> str:
         parts.append(EXISTING_TEXT.get(cfg["existing"], ""))
         if cfg["existing"] == "version":
             parts.append(f"Versionen liegen unter {job.get('version_dir') or '_Versionen'}.")
+    if job.get("share_enabled"):
+        cfg = target_cfg(job, "share")
+        parts.append("Share: " + SHARE_MODE_TEXT.get(cfg["mode"], cfg["mode"]))
+        parts.append(EXISTING_TEXT.get(cfg["existing"], ""))
+        if cfg["existing"] == "version":
+            parts.append(f"Versionen liegen unter {job.get('version_dir') or '_Versionen'}.")
     pairs = []
     for mapping in job.get("mappings") or []:
         local = mapping.get("local") or ""
@@ -941,12 +1172,22 @@ def describe(job: dict) -> str:
                 ends.append(f"SMB:{share}")
             else:
                 ends.append(f"SMB:{sub or '/'}")
+        if job.get("share_enabled"):
+            ends.append("Share:" + ((mapping.get("share") or "").strip("/") or "/"))
         pairs.append(f"{src} → {' und '.join(ends)}")
     try:
         parts.append(f"Zeitplan: {schedule_label(job)}.")
     except (KeyError, TypeError, ValueError):
         parts.append("Zeitplan: —.")
     parts.append("Ordner: " + ("; ".join(pairs) if pairs else "—") + ".")
+    if job.get("live_watch"):
+        parts.append("Live-Überwachung: neue Dateien in der Quelle starten den Auftrag.")
+    included = str(job.get("include_types") or "").strip()
+    excluded_types = str(job.get("exclude_types") or "").strip()
+    if included:
+        parts.append(f"Nur Dateitypen {included}.")
+    if excluded_types:
+        parts.append(f"Dateitypen ausgelassen: {excluded_types}.")
     if job.get("exclude_system", True):
         parts.append("System- und Temporärdateien werden ausgelassen.")
     if job.get("min_age"):
@@ -1036,11 +1277,12 @@ def build_commands(
     remote_name: str = "kdrive",
     synology_root: Path | None = None,
 ) -> list[dict]:
-    """Liefert Schritte mit argv und Probelauf-Marker. Ziele: kdrive und/oder synology."""
+    """Liefert Schritte mit argv und Probelauf-Marker. Ziele: kdrive, synology und/oder share."""
     steps: list[dict] = []
     slug = slugify(job["name"], job["id"])
     kdrive_on = job.get("kdrive_enabled", True)
     synology_on = bool(job.get("synology_enabled"))
+    share_on = bool(job.get("share_enabled"))
     if synology_on and (synology_root is None or not Path(synology_root).is_dir()):
         raise ValueError(
             f"SMB-Remotes fehlen. Im Template den Path Remotes auf {SYNOLOGY_EXAMPLE} setzen "
@@ -1048,6 +1290,7 @@ def build_commands(
         )
     kd = target_cfg(job, "kdrive")
     syn = target_cfg(job, "synology")
+    shr = target_cfg(job, "share")
     for index, mapping in enumerate(job["mappings"]):
         local = local_path(shares_root, mapping["local"])
         local_s = str(local)
@@ -1255,6 +1498,75 @@ def build_commands(
                     },
                 }
             )
+
+        if share_on:
+            mode = shr["mode"]
+            existing = shr["existing"]
+            way = "up"
+            use_backup = existing == "version"
+            share_rel = mapping.get("share") or ""
+            share_path = under_root(
+                shares_root,
+                share_rel,
+                label="Ziel-Share",
+                must_exist=False,
+            )
+            if not share_path.exists() and not dry_run:
+                share_path.mkdir(parents=True, exist_ok=True)
+            share_s = str(share_path)
+            if mode == "move":
+                op = "move"
+            elif mode == "upload":
+                op = "copy"
+            else:
+                op = "sync"
+            argv = ["rclone", op, local_s, share_s]
+            argv.extend(_common_flags(job, config_path=config_path, dry_run=dry_run))
+            argv.extend(["--filter-from", str(filter_path)])
+            if existing == "newer":
+                argv.append("--update")
+            elif existing == "skip":
+                argv.append("--ignore-existing")
+            if job["compare"] == "checksum" and existing != "newer":
+                argv.append("--checksum")
+            elif job["compare"] == "size" and existing != "newer":
+                argv.append("--size-only")
+            if mode in MIRROR_MODES:
+                if job.get("track_renames"):
+                    argv.extend(["--track-renames", "--delete-after"])
+                else:
+                    argv.append(
+                        {
+                            "after": "--delete-after",
+                            "during": "--delete-during",
+                            "before": "--delete-before",
+                        }[job["delete_mode"]]
+                    )
+            if use_backup:
+                share_backup = under_root(
+                    shares_root,
+                    f"{job['version_dir'].strip('/')}/{slug}/{stamp}/{index}",
+                    label="Share-Versionsordner",
+                    must_exist=False,
+                )
+                share_backup.mkdir(parents=True, exist_ok=True)
+                argv.extend(
+                    ["--backup-dir", str(share_backup), "--suffix", leaf, "--suffix-keep-extension"]
+                )
+            steps.append(
+                {
+                    "target": "share",
+                    "argv": argv,
+                    "plan": {
+                        "local": mapping.get("local") or "",
+                        "remote": share_rel,
+                        "dir": way,
+                        "version": use_backup,
+                        "deletes": mode in {"mirror_up", "mirror_down"},
+                        "target": "share",
+                    },
+                }
+            )
     if not steps:
         raise ValueError("Kein aktives Ziel für diesen Auftrag")
     return steps
@@ -1414,7 +1726,11 @@ def _join_root(root: str, rel: str) -> str:
 
 
 def _peer_name(target: str, remote_label: str = "WebDAV") -> str:
-    return "SMB" if target == "synology" else (remote_label or "WebDAV")
+    if target == "synology":
+        return "SMB"
+    if target == "share":
+        return "Share"
+    return remote_label or "WebDAV"
 
 
 def _dry_label(kind: str, direction: str, version: bool, target: str = "kdrive") -> str:
@@ -1556,7 +1872,7 @@ def parse_dry_run(text: str, limit: int = 400) -> tuple[list[dict], int]:
                 "kind": kind,
                 "direction": way,
                 "target": target,
-                "target_label": "SMB" if target == "synology" else "WebDAV",
+                "target_label": _peer_name(target),
                 "label": label or _dry_label(kind, way, version, target),
             }
         )
@@ -1697,7 +2013,7 @@ def parse_dry_run(text: str, limit: int = 400) -> tuple[list[dict], int]:
             version = bool(marker.get("version"))
             deletes = bool(marker.get("deletes", True))
             target = str(marker.get("target") or "kdrive")
-            if target not in {"kdrive", "synology"}:
+            if target not in {"kdrive", "synology", "share"}:
                 target = "kdrive"
             phase = None
             delete_side = None
@@ -1795,16 +2111,8 @@ def rclone_transfer_stats(text: str) -> dict:
 
 
 def source_has_files(job: dict, shares_root: Path) -> bool:
-    for mapping in job.get("mappings") or []:
-        try:
-            root = local_path(shares_root, mapping.get("local") or "")
-        except ValueError:
-            continue
-        if not root.is_dir():
-            continue
-        for path in root.rglob("*"):
-            if path.is_file():
-                return True
+    for _mapping, _root, _path in iter_source_files(job, shares_root):
+        return True
     return False
 
 

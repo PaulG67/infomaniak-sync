@@ -200,6 +200,57 @@ class Runner:
             slots -= 1
             running.add(job["id"])
 
+    def watch_tick(self) -> None:
+        settings = self.store.settings()
+        running = self.running_job_ids()
+        slots = settings["max_parallel"] - len(running)
+        if slots <= 0:
+            return
+        for job in self.store.list_jobs():
+            if slots <= 0:
+                return
+            if not job.get("enabled") or not job.get("live_watch") or job["id"] in running:
+                continue
+            if engine.schedule_block(job):
+                continue
+            try:
+                fingerprint = engine.source_watch_fingerprint(job, self.shares_root)
+                ready = engine.source_has_ready_files(job, self.shares_root)
+                matching = engine.source_has_files(job, self.shares_root)
+            except Exception:
+                log.exception("Live-Überwachung %s", job.get("name"))
+                continue
+            stored = job.get("watch_fp")
+            pending = bool(job.get("watch_pending"))
+            should_start = False
+            if pending and ready:
+                should_start = True
+            elif stored is None:
+                if ready:
+                    should_start = True
+                elif not matching:
+                    self.store.update_job(
+                        job["id"],
+                        lambda item, _fp=fingerprint: item.update(watch_fp=_fp, watch_pending=False),
+                    )
+            elif fingerprint != stored:
+                if ready:
+                    should_start = True
+                elif not matching:
+                    self.store.update_job(
+                        job["id"],
+                        lambda item, _fp=fingerprint: item.update(watch_fp=_fp, watch_pending=False),
+                    )
+            if not should_start:
+                continue
+            try:
+                self.start(job, trigger="watch")
+            except ValueError as exc:
+                log.info("Live-Überwachung %s nicht gestartet: %s", job.get("name"), exc)
+                continue
+            slots -= 1
+            running.add(job["id"])
+
     def _execute(self, run_id: str, job: dict, dry_run: bool, resync: bool, log_path: Path) -> None:
         status = "ok"
         summary = ""
@@ -219,9 +270,11 @@ class Runner:
             stamp = datetime.now(self.tz).strftime("%Y%m%d-%H%M%S")
             kd = engine.target_cfg(job, "kdrive")
             syn = engine.target_cfg(job, "synology")
+            shr = engine.target_cfg(job, "share")
             needs_versions = (
                 (job.get("kdrive_enabled", True) and (kd["existing"] == "version" or (kd["mode"] == "bisync" and resync)))
                 or (job.get("synology_enabled") and syn["existing"] == "version")
+                or (job.get("share_enabled") and shr["existing"] == "version")
             )
             if needs_versions:
                 slug = engine.slugify(job["name"], job["id"])
@@ -309,7 +362,10 @@ class Runner:
                     with log_path.open("a", encoding="utf-8") as handle:
                         handle.write("# PLAN " + json.dumps(step["plan"], ensure_ascii=False) + "\n")
                 combined_path = None
-                step_mode = engine.target_cfg(job, "kdrive" if step.get("target") == "kdrive" else "synology")["mode"]
+                step_target = step.get("target") or "kdrive"
+                if step_target not in {"kdrive", "synology", "share"}:
+                    step_target = "kdrive"
+                step_mode = engine.target_cfg(job, step_target)["mode"]
                 if dry_run and step_mode != "bisync":
                     combined_path = log_path.with_name(f"{log_path.stem}-{index}.combined")
                     combined_path.unlink(missing_ok=True)
@@ -373,14 +429,26 @@ class Runner:
             with self._lock:
                 self._procs.pop(job["id"], None)
             self.store.finish_run(run_id, status=status, summary=summary)
-            self.store.update_job(
-                job["id"],
-                lambda item, _status=status, _summary=summary: item.update(
+
+            def finish_job(item, _status=status, _summary=summary, _dry=dry_run, _job=job):
+                item.update(
                     last_status=_status,
                     last_summary=_summary,
                     last_run_at=datetime.now(self.tz).isoformat(),
-                ),
-            )
+                )
+                if _dry or not _job.get("live_watch"):
+                    return
+                try:
+                    fingerprint = engine.source_watch_fingerprint(_job, self.shares_root)
+                except Exception:
+                    fingerprint = item.get("watch_fp")
+                if _status == "pending":
+                    item["watch_pending"] = True
+                    return
+                item["watch_fp"] = fingerprint
+                item["watch_pending"] = False
+
+            self.store.update_job(job["id"], finish_job)
 
     def _append_combined(self, log_path: Path, combined_path: Path | None) -> None:
         if combined_path is None or not combined_path.is_file():
