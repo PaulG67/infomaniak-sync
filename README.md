@@ -46,6 +46,7 @@ Dann **Docker → infomaniak-sync → Force Update**. Neue Template-Felder zusä
 - Vorhandene Dateien überschreiben, nur neuere übernehmen, überspringen oder die alte Fassung in `_Versionen` legen
 - Beidseitig: neuere oder grössere Datei, Unraid oder kDrive gewinnt, oder beide Fassungen bleiben
 - Dateitypen einschliessen (zum Beispiel nur `.epub`) oder bestimmte Typen auslassen
+- Beim Verschieben auf einen anderen Share optional Unterordner löschen, in denen keine Dateien der gewählten Typen mehr liegen. Die gewählte Quelle bleibt. Andere Dateien in einem solchen Ordner werden mitgelöscht.
 - Live-Überwachung: die Quelle wird periodisch geprüft, neue Dateien starten den Auftrag. Dateien, deren Grösse noch wächst, werden nicht unvollständig übernommen
 - Optional: Live-Überwachung wartet, wenn die Unraid-Disks schlafen, und läuft erst wieder, wenn sie wach sind
 - Zeitplan manuell, im Intervall, täglich, wöchentlich oder als Cron

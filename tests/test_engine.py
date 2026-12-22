@@ -19,6 +19,7 @@ from app.engine import (
     read_rclone_section,
     host_sync_script,
     prepare_job,
+    prune_source_dirs,
     rclone_transfer_stats,
     render_filters,
     render_rclone_conf,
@@ -776,3 +777,88 @@ def test_watch_fingerprint_respects_types_and_min_age(tmp_path):
         tz=TZ,
     )
     assert not source_has_ready_files(young, root, now_ts=(root / "inbox" / "book.epub").stat().st_mtime + 10)
+
+
+def test_share_prune_dirs_keeps_source_root(tmp_path):
+    root = shares(tmp_path)
+    nested = root / "inbox" / "Autor" / "Buch"
+    nested.mkdir(parents=True)
+    (root / "library").mkdir()
+    (nested / "cover.jpg").write_bytes(b"jpg")
+    (root / "inbox" / "notes.txt").write_text("bleibt", encoding="utf-8")
+    kept = root / "inbox" / "Wartend"
+    kept.mkdir()
+    (kept / "next.epub").write_bytes(b"epub")
+    job = prepare_job(
+        payload(
+            kdrive_enabled=False,
+            share_enabled=True,
+            share_mode="move",
+            confirm_delete=True,
+            include_types=".epub",
+            share_prune_dirs=True,
+            min_age="",
+            mappings=[{"local": "inbox", "share": "library"}],
+        ),
+        old=None,
+        shares_root=root,
+        now=NOW,
+        tz=TZ,
+    )
+    assert job["share_prune_dirs"] is True
+    planned = prune_source_dirs(job, root, dry_run=True, assume_moved=True)
+    assert "inbox/Autor/Buch" in planned
+    assert "inbox/Autor" in planned
+    assert "inbox" not in planned
+    removed = prune_source_dirs(job, root)
+    assert "inbox/Autor/Buch" in removed
+    assert "inbox/Autor" in removed
+    assert (root / "inbox").is_dir()
+    assert (root / "inbox" / "notes.txt").is_file()
+    assert not (root / "inbox" / "Autor").exists()
+    assert (kept / "next.epub").is_file()
+    assert "Unterordner" in describe(job)
+    _, script = host_sync_script(
+        job,
+        shares_root=root,
+        config_dir=tmp_path / "config",
+        remote_name="Infomaniak",
+    )
+    assert "prune_moved_dirs" in script
+    assert 'prune_moved_dirs "${SHARES}/inbox"' in script
+
+
+def test_share_prune_requires_folder_and_move(tmp_path):
+    root = shares(tmp_path)
+    (root / "library").mkdir()
+    with pytest.raises(ValueError, match="überlappen"):
+        prepare_job(
+            payload(
+                kdrive_enabled=False,
+                share_enabled=True,
+                share_mode="move",
+                confirm_delete=True,
+                confirm_root=True,
+                share_prune_dirs=True,
+                mappings=[{"local": "", "share": "library"}],
+            ),
+            old=None,
+            shares_root=root,
+            now=NOW,
+            tz=TZ,
+        )
+    job = prepare_job(
+        payload(
+            kdrive_enabled=False,
+            share_enabled=True,
+            share_mode="upload",
+            share_prune_dirs=True,
+            mappings=[{"local": "photos", "share": "library"}],
+        ),
+        old=None,
+        shares_root=root,
+        now=NOW,
+        tz=TZ,
+    )
+    assert job["share_prune_dirs"] is False
+    assert prune_source_dirs(job, root) == []

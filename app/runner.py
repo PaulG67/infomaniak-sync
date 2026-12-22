@@ -420,6 +420,20 @@ class Runner:
                 self.store.update_job(job["id"], mark)
             if status == "ok" and not dry_run and int(job.get("version_keep_days") or 0) > 0 and job.get("kdrive_enabled", True):
                 self._prune(job, log_path, env, backend if isinstance(backend, dict) else self.store.backend())
+            if status == "ok" and job.get("share_prune_dirs"):
+                removed = engine.prune_source_dirs(
+                    job,
+                    self.shares_root,
+                    dry_run=dry_run,
+                    assume_moved=dry_run,
+                )
+                with log_path.open("a", encoding="utf-8") as handle:
+                    handle.write("\n# Unterordner ohne Dateien der gewählten Typen\n")
+                    if not removed:
+                        handle.write("# keine\n")
+                    for rel in removed:
+                        prefix = "würde löschen" if dry_run else "gelöscht"
+                        handle.write(f"# {prefix}: {rel}\n")
             log_text = log_path.read_text(encoding="utf-8", errors="replace") if log_path.exists() else ""
             if status == "cancelled":
                 summary = summary or "abgebrochen"

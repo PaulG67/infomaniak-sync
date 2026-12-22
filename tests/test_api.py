@@ -29,18 +29,18 @@ def test_health_and_create_job(env):
     client = create_app().test_client()
     health = client.get("/health")
     assert health.status_code == 200
-    assert health.get_json()["version"] == "1.4.1"
+    assert health.get_json()["version"] == "1.5.0"
     page = client.get("/")
     html = page.get_data(as_text=True)
-    assert "Version 1.4.1" in html
-    assert "app.js?v=1.4.1" in html
+    assert "Version 1.5.0" in html
+    assert "app.js?v=1.5.0" in html
     assert "Einstellungen" in html
     assert 'data-tab="settings"' in html
     assert 'data-tab="connection"' not in html
     assert page.headers["Cache-Control"] == "no-store"
     state = client.get("/api/state").get_json()
     assert state["share_count"] == 2
-    assert state["app_version"] == "1.4.1"
+    assert state["app_version"] == "1.5.0"
     assert "disk_spin" in state
     assert "synology_ok" in state
     assert "synology" in state
@@ -395,6 +395,34 @@ def test_share_job_preview_without_webdav(env):
     assert "rclone copy" in commands
     assert "docs" in commands
     assert "Live-Überwachung" in preview.get_json()["description"]
+
+
+def test_share_move_can_prune_subdirs(env):
+    client = create_app().test_client()
+    shares = env["shares"]
+    nested = shares / "photos" / "album"
+    nested.mkdir()
+    (nested / "cover.jpg").write_bytes(b"jpg")
+    payload = {
+        "name": "Buecher",
+        "kdrive_enabled": False,
+        "share_enabled": True,
+        "share_mode": "move",
+        "confirm_delete": True,
+        "include_types": ".epub",
+        "share_prune_dirs": True,
+        "min_age": "",
+        "mappings": [{"local": "photos", "share": "docs"}],
+    }
+    created = client.post("/api/jobs", json=payload)
+    assert created.status_code == 200, created.get_json()
+    assert created.get_json()["job"]["share_prune_dirs"] is True
+    preview = client.post("/api/preview", json={"job": payload})
+    assert preview.status_code == 200, preview.get_json()
+    commands = "\n".join(preview.get_json()["commands"])
+    assert "rclone move" in commands
+    assert "photos/album" in commands
+    assert "Unterordner" in preview.get_json()["description"]
 
 
 def test_state_survives_incomplete_job_mappings(env):

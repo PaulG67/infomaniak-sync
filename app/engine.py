@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shlex
+import shutil
 import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -128,6 +130,7 @@ def blank_job() -> dict:
         "excludes": "",
         "include_types": "",
         "exclude_types": "",
+        "share_prune_dirs": False,
         "live_watch": False,
         "live_watch_awake_only": False,
         "create_empty_dirs": True,
@@ -662,6 +665,169 @@ def source_still_changing(before: str, after: str) -> bool:
     return bool(before) and before != after
 
 
+_SIZE_BYTES = {
+    "": 1,
+    "b": 1,
+    "k": 1000,
+    "kb": 1000,
+    "kib": 1024,
+    "m": 1000**2,
+    "mb": 1000**2,
+    "mib": 1024**2,
+    "g": 1000**3,
+    "gb": 1000**3,
+    "gib": 1024**3,
+    "t": 1000**4,
+    "tb": 1000**4,
+    "tib": 1024**4,
+}
+
+
+def parse_size_bytes(value: str) -> float | None:
+    raw = str(value or "").strip()
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)([KkMmGgTt](?:i)?[Bb]?)?", raw)
+    if not match:
+        return None
+    unit = (match.group(2) or "").lower()
+    factor = _SIZE_BYTES.get(unit)
+    if factor is None:
+        return None
+    return float(match.group(1)) * factor
+
+
+def _counts_as_type_file(job: dict, rel_parts: tuple[str, ...], name: str) -> bool:
+    if job.get("exclude_system", True) and _is_system_rel(rel_parts, name):
+        return False
+    return file_matches_job_types(name, job)
+
+
+def _file_would_move(job: dict, path: Path, *, now_ts: float) -> bool:
+    try:
+        stat = path.stat()
+    except OSError:
+        return False
+    min_age = duration_seconds(str(job.get("min_age") or ""))
+    if min_age and (now_ts - stat.st_mtime) < min_age:
+        return False
+    limit = parse_size_bytes(str(job.get("max_size") or ""))
+    if limit is not None and stat.st_size > limit:
+        return False
+    return True
+
+
+def dir_has_remaining_type_files(
+    job: dict,
+    directory: Path,
+    root: Path,
+    *,
+    assume_moved: bool = False,
+    now_ts: float | None = None,
+) -> bool:
+    now_ts = time_now() if now_ts is None else now_ts
+    try:
+        walker = os.walk(directory, followlinks=False)
+    except OSError:
+        return True
+    for current, dirnames, filenames in walker:
+        current_path = Path(current)
+        dirnames[:] = [name for name in dirnames if not (current_path / name).is_symlink()]
+        for name in filenames:
+            path = current_path / name
+            if path.is_symlink() or not path.is_file():
+                continue
+            try:
+                rel_parts = path.relative_to(root).parts
+            except ValueError:
+                return True
+            if not _counts_as_type_file(job, rel_parts, name):
+                continue
+            if assume_moved and _file_would_move(job, path, now_ts=now_ts):
+                continue
+            return True
+    return False
+
+
+def source_dirs_to_prune(
+    job: dict,
+    shares_root: Path,
+    *,
+    assume_moved: bool = False,
+    now_ts: float | None = None,
+) -> list[tuple[Path, Path, Path]]:
+    """Unterordner der Quelle, die nach dem Verschieben keine Dateien der gewählten Typen mehr haben."""
+    if not (
+        job.get("share_enabled")
+        and target_cfg(job, "share")["mode"] == "move"
+        and job.get("share_prune_dirs")
+    ):
+        return []
+    found: list[tuple[Path, Path, Path]] = []
+    shares_base = shares_root.resolve()
+    for mapping in job.get("mappings") or []:
+        try:
+            root = local_path(shares_root, mapping.get("local") or "")
+        except ValueError:
+            continue
+        root = root.resolve()
+        try:
+            root.relative_to(shares_base)
+        except ValueError:
+            continue
+        candidates: list[Path] = []
+        for current, dirnames, _filenames in os.walk(root, followlinks=False, topdown=True):
+            current_path = Path(current)
+            dirnames[:] = [name for name in dirnames if not (current_path / name).is_symlink()]
+            if current_path == root:
+                continue
+            candidates.append(current_path)
+        candidates.sort(key=lambda item: len(item.parts), reverse=True)
+        for directory in candidates:
+            try:
+                resolved = directory.resolve()
+                resolved.relative_to(root)
+                resolved.relative_to(shares_base)
+            except (OSError, ValueError):
+                continue
+            if resolved == root or resolved == shares_base:
+                continue
+            if dir_has_remaining_type_files(
+                job, resolved, root, assume_moved=assume_moved, now_ts=now_ts
+            ):
+                continue
+            found.append((root, resolved, shares_base))
+    return found
+
+
+def prune_source_dirs(
+    job: dict,
+    shares_root: Path,
+    *,
+    dry_run: bool = False,
+    assume_moved: bool = False,
+    now_ts: float | None = None,
+) -> list[str]:
+    removed: list[str] = []
+    seen: set[str] = set()
+    for root, directory, _shares_base in source_dirs_to_prune(
+        job, shares_root, assume_moved=assume_moved or dry_run, now_ts=now_ts
+    ):
+        try:
+            rel = directory.relative_to(shares_root.resolve()).as_posix()
+        except ValueError:
+            continue
+        if rel in seen:
+            continue
+        if not dry_run:
+            if not directory.is_dir() or directory.is_symlink():
+                continue
+            if dir_has_remaining_type_files(job, directory, root, assume_moved=False, now_ts=now_ts):
+                continue
+            shutil.rmtree(directory)
+        seen.add(rel)
+        removed.append(rel)
+    return removed
+
+
 def option_signature(job: dict) -> str:
     payload = {
         "compare": job["compare"],
@@ -671,6 +837,7 @@ def option_signature(job: dict) -> str:
         "exclude_system": job["exclude_system"],
         "include_types": job.get("include_types") or "",
         "exclude_types": job.get("exclude_types") or "",
+        "share_prune_dirs": bool(job.get("share_prune_dirs")),
         "copy_links": job["copy_links"],
         "create_empty_dirs": job["create_empty_dirs"],
         "version_dir": job["version_dir"],
@@ -969,6 +1136,10 @@ def prepare_job(
         raise ValueError("Ausschlüsse sind zu lang")
     include_types = format_file_types(raw.get("include_types") if "include_types" in raw else (old or {}).get("include_types"))
     exclude_types = format_file_types(raw.get("exclude_types") if "exclude_types" in raw else (old or {}).get("exclude_types"))
+    share_prune_dirs = as_bool(
+        raw.get("share_prune_dirs") if "share_prune_dirs" in raw else (old or {}).get("share_prune_dirs")
+    )
+    prune_dirs = bool(share_enabled and share_mode == "move" and share_prune_dirs)
     live_watch = as_bool(raw.get("live_watch") if "live_watch" in raw else (old or {}).get("live_watch"))
     live_watch_awake_only = as_bool(
         raw.get("live_watch_awake_only") if "live_watch_awake_only" in raw else (old or {}).get("live_watch_awake_only")
@@ -1009,6 +1180,8 @@ def prepare_job(
             if _share_paths_overlap(local, share):
                 raise ValueError("Quelle und Ziel-Share dürfen sich nicht überlappen")
             under_root(shares_root, share, label="Ziel-Share", must_exist=False)
+        if prune_dirs and not local:
+            raise ValueError("Unterordner löschen geht nur, wenn die Quelle ein Ordner ist.")
         mappings.append(
             {
                 "local": local,
@@ -1070,6 +1243,7 @@ def prepare_job(
         "excludes": excludes.replace("\r\n", "\n").replace("\r", "\n"),
         "include_types": include_types,
         "exclude_types": exclude_types,
+        "share_prune_dirs": prune_dirs,
         "live_watch": live_watch,
         "live_watch_awake_only": bool(live_watch and live_watch_awake_only),
         "create_empty_dirs": as_bool(raw.get("create_empty_dirs"), True),
@@ -1201,6 +1375,11 @@ def describe(job: dict) -> str:
         parts.append(f"Nur Dateitypen {included}.")
     if excluded_types:
         parts.append(f"Dateitypen ausgelassen: {excluded_types}.")
+    if job.get("share_prune_dirs"):
+        parts.append(
+            "Unterordner ohne Dateien der gewählten Typen werden nach dem Verschieben gelöscht. "
+            "Die gewählte Quelle bleibt. Andere Dateien in einem solchen Ordner werden mitgelöscht."
+        )
     if job.get("exclude_system", True):
         parts.append("System- und Temporärdateien werden ausgelassen.")
     if job.get("min_age"):
@@ -1724,10 +1903,77 @@ def host_sync_script(
             body.rstrip("\n"),
             delim,
             *rendered,
-            "",
         ]
     )
+    if job.get("share_prune_dirs"):
+        lines.extend(_host_prune_script(job))
+    lines.append("")
     return f"{slugify(job['name'], job['id'])}.sh", "\n".join(lines)
+
+
+def _host_prune_script(job: dict) -> list[str]:
+    included = parse_file_types(job.get("include_types"))
+    excluded = parse_file_types(job.get("exclude_types"))
+    lines = [
+        "",
+        "# Unterordner ohne Dateien der gewählten Typen löschen. Die gewählte Quelle bleibt.",
+        "has_type_file() {",
+        '  local dir="$1"',
+        '  local file base ext',
+        '  while IFS= read -r -d "" file; do',
+        '    base="${file##*/}"',
+        '    ext="${base##*.}"',
+        '    if [[ "$base" == "$ext" ]]; then ext=""; else ext="$(printf "%s" "$ext" | tr "[:upper:]" "[:lower:]")"; fi',
+    ]
+    if job.get("exclude_system", True):
+        lines.extend(
+            [
+                '    case "$base" in',
+                '      .DS_Store|Thumbs.db|*.partial|*.tmp|*.PARTIAL|*.TMP|~$*|*~) continue ;;',
+                "    esac",
+            ]
+        )
+    if excluded:
+        pattern = "|".join(excluded)
+        lines.append(f'    case "$ext" in {pattern}) continue ;; esac')
+    if included:
+        pattern = "|".join(included)
+        lines.extend(
+            [
+                f'    case "$ext" in {pattern}) return 0 ;; esac',
+                "  done < <(find \"$dir\" -type f -print0 2>/dev/null)",
+                "  return 1",
+                "}",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                '    [[ -n "$ext" || -n "$base" ]] && return 0',
+                "  done < <(find \"$dir\" -type f -print0 2>/dev/null)",
+                "  return 1",
+                "}",
+            ]
+        )
+    lines.extend(
+        [
+            "prune_moved_dirs() {",
+            '  local root="$1"',
+            '  [[ -d "$root" ]] || return 0',
+            '  while IFS= read -r dir; do',
+            '    [[ "$dir" == "$root" ]] && continue',
+            '    if has_type_file "$dir"; then continue; fi',
+            '    rm -rf -- "$dir"',
+            '  done < <(find "$root" -mindepth 1 -depth -type d 2>/dev/null)',
+            "}",
+        ]
+    )
+    for mapping in job.get("mappings") or []:
+        local = mapping.get("local") or ""
+        if not local:
+            continue
+        lines.append(f'prune_moved_dirs "${{SHARES}}/{local}"')
+    return lines
 
 
 def _join_root(root: str, rel: str) -> str:

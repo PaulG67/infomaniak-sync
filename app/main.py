@@ -621,7 +621,13 @@ def create_app() -> Flask:
             {
                 "ok": True,
                 "description": engine.describe(job),
-                "commands": [engine.format_command(step["argv"]) for step in steps],
+                "commands": [engine.format_command(step["argv"]) for step in steps]
+                + [
+                    f"# Unterordner löschen: {rel}"
+                    for rel in engine.prune_source_dirs(
+                        job, shares_root, dry_run=True, assume_moved=True
+                    )
+                ],
             }
         )
 

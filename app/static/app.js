@@ -402,6 +402,10 @@ function renderEdit(id) {
             </div>
             <div id="share-dests">${maps.map((item, index) => shareDestRow(item, index)).join("")}</div>
             <p class="hint">Zielordner darf anders heissen und muss ein anderer Pfad als die Quelle sein.</p>
+            <div data-share-prune>
+              <label class="inline check"><input type="checkbox" name="share_prune_dirs" ${job.share_prune_dirs ? "checked" : ""} /> Unterordner löschen, wenn keine Dateien dieses Typs mehr darin liegen</label>
+              <p class="hint">Nach dem Verschieben werden Unterordner entfernt, sobald darin keine Dateien der gewählten Typen mehr liegen. Die gewählte Quelle bleibt. Andere Dateien in einem solchen Ordner werden mitgelöscht.</p>
+            </div>
           </div>
         </section>
       </div>
@@ -685,6 +689,7 @@ function syncVisibility() {
   const ocrOn = !!field("ocr_pdf")?.checked;
   form.querySelector("[data-ocr-langs]")?.toggleAttribute("hidden", !ocrOn);
   form.querySelector("[data-live-awake]")?.toggleAttribute("hidden", !field("live_watch")?.checked);
+  form.querySelector("[data-share-prune]")?.toggleAttribute("hidden", !(shareOn && isMoveMode(shareMode)));
   form.querySelector("#target-kdrive")?.classList.toggle("is-off", !kdriveOn);
   form.querySelector("#target-synology")?.classList.toggle("is-off", !synOn);
   form.querySelector("#target-share")?.classList.toggle("is-off", !shareOn);
@@ -755,6 +760,7 @@ function readJob() {
     excludes: field("excludes").value,
     include_types: field("include_types")?.value.trim() || "",
     exclude_types: field("exclude_types")?.value.trim() || "",
+    share_prune_dirs: shareOn && isMoveMode(shareMode) && !!field("share_prune_dirs")?.checked,
     live_watch: !!field("live_watch")?.checked,
     live_watch_awake_only: !!field("live_watch")?.checked && !!field("live_watch_awake_only")?.checked,
     compare: field("compare").value,
